@@ -1,0 +1,57 @@
+# What runs by itself for every push: the checks that need no phone, and the APK.
+#
+#   checks   nothing of Windows in the repository, translations fit the texts, the scripts parse
+#   apk      builds everything there is, up to the APK, which can be downloaded from the run
+#
+# What needs Android itself is left for a phone: the GPU, sound, the app (docs/development.md).
+name: Build
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # a pull request is checked out as merged: the first parent is what it goes into
+      - run: python3 scripts/check_tree.py
+      - run: for f in scripts/*.sh linux/*.sh macos/*.sh scripts/local/macos/adb; do bash -n "$f" || exit 1; done
+      - run: python3 -m compileall -q scripts
+
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install Ninja, Zig and the Android tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq ninja-build
+          pip install --break-system-packages ziglang==0.17.0 || pip install --break-system-packages ziglang
+          printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' | sudo tee /usr/local/bin/zig >/dev/null
+          sudo chmod +x /usr/local/bin/zig && zig version
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-36" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+      - name: Make a key to sign with
+        run: |
+          mkdir -p ~/.android
+          keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Android Debug"
+      - name: Build
+        run: ./scripts/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shubak-debug
+          path: build-apk/Shubak.apk
